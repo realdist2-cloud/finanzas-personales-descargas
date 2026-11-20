@@ -1,0 +1,73 @@
+# Mantiene activo el proyecto de Supabase de licencias: una consulta liviana por día a su API
+# REST, para que el plan gratuito no lo pause por inactividad (7 días sin pedidos a la API).
+#
+# Usa SOLO la clave publicable (la misma que lleva la app instalada), nunca la service_role.
+# Las dos cosas van como secrets del repo: SUPABASE_URL y SUPABASE_PUBLISHABLE_KEY.
+#
+# Las tablas de licencias están cerradas para esa clave (RLS sin políticas y sin permisos), así
+# que la respuesta esperada es HTTP 401 con el código 42501 de Postgres ("permission denied"):
+# eso prueba que el pedido pasó por la API y llegó a la base. Cualquier otra cosa (5xx, proyecto
+# pausado, sin respuesta) hace fallar el job y GitHub avisa por mail.
+name: Mantener activo Supabase
+
+on:
+  schedule:
+    - cron: '23 9 * * *'   # todos los días a las 09:23 UTC (06:23 en Argentina)
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    name: Consulta liviana a la API REST
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Consultar Supabase con la clave publicable
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          set -u
+          if [ -z "${SUPABASE_URL}" ] || [ -z "${SUPABASE_PUBLISHABLE_KEY}" ]; then
+            echo "::error::Faltan los secrets SUPABASE_URL y/o SUPABASE_PUBLISHABLE_KEY (Settings → Secrets and variables → Actions)."
+            exit 1
+          fi
+          case "${SUPABASE_PUBLISHABLE_KEY}" in
+            sb_secret_*|eyJ*) echo "::error::La clave configurada no es la publicable (tiene que empezar con sb_publishable_)."; exit 1;;
+          esac
+
+          cuerpo="$(mktemp)"
+
+          # 1) REST: PostgREST → Postgres. Respuesta esperada: 401 + 42501 (tablas cerradas) o 200.
+          estado="$(curl -sS --max-time 30 -o "$cuerpo" -w '%{http_code}' \
+            -H "apikey: ${SUPABASE_PUBLISHABLE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_PUBLISHABLE_KEY}" \
+            "${SUPABASE_URL}/rest/v1/licencias?select=id&limit=1" || echo 000)"
+          echo "REST /rest/v1/licencias → HTTP ${estado}"
+          case "${estado}" in
+            200)
+              echo "La tabla respondió."
+              ;;
+            401|403)
+              if grep -q '42501' "$cuerpo"; then
+                echo "Permiso denegado por Postgres (esperado): la consulta llegó a la base."
+              else
+                echo "::error::Respuesta ${estado} sin el código 42501:"; cat "$cuerpo"; echo; exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Respuesta inesperada HTTP ${estado}:"; cat "$cuerpo"; echo; exit 1
+              ;;
+          esac
+
+          # 2) Auth: health del servicio (200 si el proyecto está activo).
+          estado_auth="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' \
+            -H "apikey: ${SUPABASE_PUBLISHABLE_KEY}" \
+            "${SUPABASE_URL}/auth/v1/health" || echo 000)"
+          echo "Auth /auth/v1/health → HTTP ${estado_auth}"
+          if [ "${estado_auth}" != "200" ]; then
+            echo "::error::Auth no respondió 200."; exit 1
+          fi
+
+          echo "Supabase registró actividad: todo bien."
